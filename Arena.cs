@@ -7,7 +7,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Arena", "SCR98", "2.0.1")]
+    [Info("Arena", "SCR98", "2.0.2")]
     [Description("Arena de NPC con aspecto de jugador que corren y esquivan obstáculos. Todo se controla desde un panel.")]
     class Arena : RustPlugin
     {
@@ -291,6 +291,10 @@ namespace Oxide.Plugins
         private int maskVuelo;
         private int maskArboles;
 
+        // Colecciones reutilizadas para no generar basura en cada tick
+        private readonly HashSet<int> ocupadosCache = new HashSet<int>();
+        private readonly List<Vector3> posJugadores = new List<Vector3>(); // posiciones de los jugadores (se leen una vez por calculo de LOD)
+
         // Interfaz
         private readonly HashSet<ulong> abiertos = new HashSet<ulong>();
         private readonly Dictionary<ulong, string> ultimoVivos = new Dictionary<ulong, string>();
@@ -360,7 +364,15 @@ namespace Oxide.Plugins
             abiertos.Remove(player.userID);
             ultimoVivos.Remove(player.userID);
             ultimoMarcador.Remove(player.userID);
-            timersMarcador.Remove(player.userID);
+
+            // Se destruye el timer de la vista previa antes de olvidarlo
+            Timer previo;
+            if (timersMarcador.TryGetValue(player.userID, out previo))
+            {
+                if (previo != null && !previo.Destroyed) previo.Destroy();
+                timersMarcador.Remove(player.userID);
+            }
+
             AjustarTick();
         }
 
@@ -1101,6 +1113,7 @@ namespace Oxide.Plugins
             contadorNpc = 0;
             pendientes.Clear();
             ultimoTick = Time.realtimeSinceStartup;
+            cursorFrame = 0;
 
             if (config.RemoveAnimals) EscanearAnimales();
 
@@ -1184,6 +1197,7 @@ namespace Oxide.Plugins
             public BasePlayer Pasajero;
             public float Inicio;
             public float Fin;             // limite de tiempo por si nunca llega a pararse
+            public float UltimoCheck;     // ultima comprobacion (para medir el tiempo real transcurrido)
             public Vector3 UltimaPos;
             public float Quieto;          // tiempo seguido sin moverse (ya aterrizo)
             public bool Destruido;        // ya esta condenado: se retira en el siguiente frame
@@ -1254,6 +1268,7 @@ namespace Oxide.Plugins
                 Pasajero = b.Pasajero,
                 Inicio = ahora,
                 Fin = ahora + 25f,
+                UltimoCheck = ahora,
                 UltimaPos = mini.transform.position
             });
             b.Pasajero = null;
@@ -1275,9 +1290,12 @@ namespace Oxide.Plugins
                     try { c.Mini.SendNetworkUpdate_Position(); }
                     catch (Exception) { }
 
+                    // Tiempo real desde la ultima comprobacion (el tick no siempre dura justo 0.1 s)
+                    float dtReal = ahora - c.UltimoCheck;
+                    c.UltimoCheck = ahora;
 
                     Vector3 p = c.Mini.transform.position;
-                    if ((p - c.UltimaPos).sqrMagnitude < 0.0025f) c.Quieto += 0.1f;
+                    if ((p - c.UltimaPos).sqrMagnitude < 0.0025f) c.Quieto += dtReal;
                     else
                     {
                         c.Quieto = 0f;
@@ -1299,38 +1317,48 @@ namespace Oxide.Plugins
         // explosion ni restos y el pasajero desaparece. Con "destruido" el pasajero que siga dentro muere.
         private void TerminarCaida(Caida c, bool destruido = false, BasePlayer culpable = null)
         {
-            BasePlayer pas = c.Pasajero;
-            c.Pasajero = null;
-
-            if (pas != null && !pas.IsDestroyed)
+            try
             {
-                if (destruido && !pas.IsDead())
-                {
-                    matandoPasajero = true;
-                    try { pas.Hurt(1000f, Rust.DamageType.Collision, culpable, false); }
-                    catch (Exception ex) { RegistrarError("muerte del pasajero", ex); }
-                    finally { matandoPasajero = false; }
-                }
+                BasePlayer pas = c.Pasajero;
+                c.Pasajero = null;
 
-                // Si por algun motivo sigue vivo, se retira igualmente
-                if (!pas.IsDestroyed && !pas.IsDead())
+                if (pas != null && !pas.IsDestroyed)
+                {
+                    if (destruido && !pas.IsDead())
+                    {
+                        matandoPasajero = true;
+                        try { pas.Hurt(1000f, Rust.DamageType.Collision, culpable, false); }
+                        catch (Exception ex) { RegistrarError("muerte del pasajero", ex); }
+                        finally { matandoPasajero = false; }
+                    }
+
+                    // Si por algun motivo sigue vivo, se retira igualmente
+                    if (!pas.IsDestroyed && !pas.IsDead())
+                    {
+                        botNpcs.Remove(pas);
+                        pas.Kill();
+                    }
+                }
+                else if (pas != null)
                 {
                     botNpcs.Remove(pas);
-                    pas.Kill();
                 }
             }
-            else if (pas != null)
+            catch (Exception ex)
             {
-                botNpcs.Remove(pas);
+                RegistrarError("terminar caida", ex);
             }
-
-            if (c.Mini != null && !c.Mini.IsDestroyed)
+            finally
             {
-                VaciarCombustible(c.Mini);
-                muertes.Add(new KeyValuePair<Vector3, float>(c.Mini.transform.position, Time.realtimeSinceStartup));
-                c.Mini.Kill();
+                // El mini se retira siempre, aunque algo haya fallado con el pasajero
+                if (c.Mini != null && !c.Mini.IsDestroyed)
+                {
+                    VaciarCombustible(c.Mini);
+                    muertes.Add(new KeyValuePair<Vector3, float>(c.Mini.transform.position, Time.realtimeSinceStartup));
+                    c.Mini.Kill();
+                }
+                c.Mini = null;
             }
-            c.Mini = null;
         }
 
         // Elimina el minihelicoptero sin explosion ni restos
@@ -1376,6 +1404,17 @@ namespace Oxide.Plugins
 
                 bool calcularLod = contadorTick % 5 == 0;
 
+                // Las posiciones de los jugadores se leen una sola vez para todos los NPC
+                if (calcularLod)
+                {
+                    posJugadores.Clear();
+                    foreach (BasePlayer p in BasePlayer.activePlayerList)
+                    {
+                        if (p == null || !p.IsConnected || p.IsDead() || botNpcs.Contains(p)) continue;
+                        posJugadores.Add(p.transform.position);
+                    }
+                }
+
                 for (int i = bots.Count - 1; i >= 0; i--)
                 {
                     Bot b = bots[i];
@@ -1404,9 +1443,14 @@ namespace Oxide.Plugins
             }
         }
 
-        // Movimiento en OnFrame sin presupuesto adaptativo: no se retrasa un NPC al llegar
-        // a un limite de milisegundos. Se conserva el intervalo original por distancia (LOD),
-        // la deteccion de obstaculos y todas las comprobaciones de colision.
+        // Movimiento en OnFrame con presupuesto de tiempo solo para los NPC lejanos:
+        // los cercanos (Lod 1) y los minis nunca se retrasan. Si se agotan PresupuestoMs en un frame,
+        // los lejanos esperan al siguiente (acumulan dt y dan un paso mas largo, con tope de 0.25 s).
+        // El cursor rota para que no sean siempre los mismos los que esperan.
+        private const double PresupuestoMs = 5.0;
+        private int cursorFrame;
+        private readonly System.Diagnostics.Stopwatch reloj = new System.Diagnostics.Stopwatch();
+
         private void OnFrame(float delta)
         {
             if (!arenaActiva || bots.Count == 0) return;
@@ -1415,27 +1459,35 @@ namespace Oxide.Plugins
             {
                 float ahora = Time.realtimeSinceStartup;
                 redFrame = 0;
+                reloj.Restart();
+
+                int total = bots.Count;
+                if (cursorFrame >= total) cursorFrame = 0;
 
                 // Se recorre la lista completa en cada frame. El intervalo individual evita
                 // recalcular la IA de los NPC antes de que les toque su siguiente paso.
-                for (int i = 0; i < bots.Count; i++)
+                for (int k = 0; k < total && k < bots.Count; k++)
                 {
+                    int i = (cursorFrame + k) % bots.Count;
                     Bot b = bots[i];
                     if (b == null || b.Roto || b.Npc == null || b.Npc.IsDestroyed || b.Npc.IsDead()) continue;
                     if (b.Tipo == TipoBot.Quieto) continue;
 
-                    // Cerca: 20 pasos/s; distancia media: 10; lejos: 5. Nunca se degrada
-                    // automaticamente por carga, evitando que el movimiento pierda regularidad.
-                    float intervalo = EsMini(b.Tipo) ? 0f : 0.05f * Mathf.Max(1, b.Lod);
+                    // Cerca: 20 pasos/s; distancia media: 10; lejos: 5.
+                    bool mini = EsMini(b.Tipo);
+                    float intervalo = mini ? 0f : 0.05f * Mathf.Max(1, b.Lod);
                     float dtBot = ahora - b.UltimoMov;
                     if (dtBot < intervalo) continue;
+
+                    // Presupuesto agotado: solo esperan los lejanos (los cercanos y los minis siguen)
+                    if (!mini && b.Lod > 1 && reloj.Elapsed.TotalMilliseconds > PresupuestoMs) continue;
 
                     b.UltimoMov = ahora;
                     if (dtBot > 0.25f) dtBot = 0.25f;
 
                     try
                     {
-                        if (EsMini(b.Tipo)) MoverMini(b, dtBot, i, ahora);
+                        if (mini) MoverMini(b, dtBot, i, ahora);
                         else MoverBot(b, dtBot, i, ahora);
                     }
                     catch (Exception ex)
@@ -1443,7 +1495,7 @@ namespace Oxide.Plugins
                         b.Roto = true;
                         RegistrarError("mover NPC (" + b.Tipo + ")", ex);
 
-                        if (EsMini(b.Tipo) && ++erroresMini >= 3 && (config.CantMinis > 0 || config.CantMinisDobles > 0))
+                        if (mini && ++erroresMini >= 3 && (config.CantMinis > 0 || config.CantMinisDobles > 0))
                         {
                             config.CantMinis = 0;
                             config.CantMinisDobles = 0;
@@ -1452,6 +1504,8 @@ namespace Oxide.Plugins
                         }
                     }
                 }
+
+                cursorFrame = (cursorFrame + 1) % Mathf.Max(1, bots.Count);
             }
             catch (Exception ex)
             {
@@ -1460,14 +1514,14 @@ namespace Oxide.Plugins
         }
 
         // Cada cuantos "pasos" piensa un NPC segun lo cerca que tenga al jugador mas proximo
+        // (usa las posiciones calculadas una sola vez en TickArena)
         private int NivelLod(Vector3 pos)
         {
             float mejor = float.MaxValue;
 
-            foreach (BasePlayer p in BasePlayer.activePlayerList)
+            for (int i = 0; i < posJugadores.Count; i++)
             {
-                if (p == null || !p.IsConnected || p.IsDead()) continue;
-                float d = (p.transform.position - pos).sqrMagnitude;
+                float d = (posJugadores[i] - pos).sqrMagnitude;
                 if (d < mejor) mejor = d;
             }
 
@@ -1491,13 +1545,13 @@ namespace Oxide.Plugins
                     if (bots[i].Tipo == tipo && bots[i].Slot >= maximo) QuitarBot(bots[i]);
 
                 // Faltan: se ocupan los huecos libres
-                var ocupados = new HashSet<int>();
-                foreach (Bot b in bots) if (b.Tipo == tipo) ocupados.Add(b.Slot);
-                foreach (Pendiente p in pendientes) if (p.Tipo == tipo) ocupados.Add(p.Slot);
+                ocupadosCache.Clear();
+                foreach (Bot b in bots) if (b.Tipo == tipo) ocupadosCache.Add(b.Slot);
+                foreach (Pendiente p in pendientes) if (p.Tipo == tipo) ocupadosCache.Add(p.Slot);
 
                 for (int s = 0; s < maximo; s++)
                 {
-                    if (!ocupados.Contains(s))
+                    if (!ocupadosCache.Contains(s))
                         pendientes.Add(new Pendiente { Tipo = tipo, Slot = s, Hora = ahora });
                 }
             }
@@ -2552,18 +2606,16 @@ namespace Oxide.Plugins
         // Deposito de gasolina del mini (por reflexion, para no depender de la version del juego)
         private System.Reflection.MethodInfo miSistemaComb;
         private System.Reflection.MethodInfo miContenedorComb;
-        private bool combBuscado;
 
         private StorageContainer ContenedorCombustible(BaseVehicle mini)
         {
             try
             {
-                // La reflexion se resuelve una sola vez (antes se repetia por cada mini y cada segundo)
-                if (!combBuscado)
-                {
-                    combBuscado = true;
-                    miSistemaComb = mini.GetType().GetMethod("GetFuelSystem");
-                }
+                if (mini == null) return null;
+
+                // La reflexion se resuelve una sola vez (antes se repetia por cada mini y cada segundo);
+                // si no se encuentra el metodo, se vuelve a intentar en la siguiente llamada
+                if (miSistemaComb == null) miSistemaComb = mini.GetType().GetMethod("GetFuelSystem");
                 if (miSistemaComb == null) return null;
 
                 object sistema = miSistemaComb.Invoke(mini, null);
