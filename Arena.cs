@@ -7,7 +7,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Arena", "SCR98", "2.0.0")]
+    [Info("Arena", "SCR98", "2.0.1")]
     [Description("Arena de NPC con aspecto de jugador que corren y esquivan obstáculos. Todo se controla desde un panel.")]
     class Arena : RustPlugin
     {
@@ -282,7 +282,6 @@ namespace Oxide.Plugins
         private Timer arenaTimer;
         private float ultimoTick;
         private int contadorTick;
-        private int contadorFrame;
         private readonly List<KeyValuePair<Vector3, float>> muertes = new List<KeyValuePair<Vector3, float>>();
         private int contadorNpc;
         private ulong idUnico;
@@ -1350,8 +1349,6 @@ namespace Oxide.Plugins
         }
 
         private readonly HashSet<string> erroresVistos = new HashSet<string>();
-        private readonly System.Diagnostics.Stopwatch reloj = new System.Diagnostics.Stopwatch();
-        private int cursorFrame;
 
         // Cada error distinto se muestra una vez con su traza completa (para poder localizarlo)
         private void RegistrarError(string donde, Exception ex)
@@ -1407,9 +1404,9 @@ namespace Oxide.Plugins
             }
         }
 
-        // El movimiento va en OnFrame para que sea fluido, pero cada NPC solo "piensa" a su ritmo
-        // (20 veces/s cerca, menos lejos) y hay un presupuesto de tiempo por frame: si se gasta,
-        // el resto sigue en el frame siguiente. Asi el servidor nunca se bloquea por los NPC.
+        // Movimiento en OnFrame sin presupuesto adaptativo: no se retrasa un NPC al llegar
+        // a un limite de milisegundos. Se conserva el intervalo original por distancia (LOD),
+        // la deteccion de obstaculos y todas las comprobaciones de colision.
         private void OnFrame(float delta)
         {
             if (!arenaActiva || bots.Count == 0) return;
@@ -1417,44 +1414,25 @@ namespace Oxide.Plugins
             try
             {
                 float ahora = Time.realtimeSinceStartup;
-                contadorFrame++;
                 redFrame = 0;
 
-                reloj.Reset();
-                reloj.Start();
-
-                int total = bots.Count;
-                if (cursorFrame >= total) cursorFrame = 0;
-
-                bool corteDePresupuesto = false;
-
-                for (int k = 0; k < total && k < bots.Count; k++)
+                // Se recorre la lista completa en cada frame. El intervalo individual evita
+                // recalcular la IA de los NPC antes de que les toque su siguiente paso.
+                for (int i = 0; i < bots.Count; i++)
                 {
-                    // El presupuesto se mira ANTES de mover cada NPC (asi nunca se pasa por mucho)
-                    if (k > 0 && reloj.Elapsed.TotalMilliseconds > PresupuestoMs)
-                    {
-                        cursorFrame = (cursorFrame + k) % bots.Count;
-                        corteDePresupuesto = true;
-                        break;
-                    }
-
-                    int i = (cursorFrame + k) % bots.Count;
                     Bot b = bots[i];
-
                     if (b == null || b.Roto || b.Npc == null || b.Npc.IsDestroyed || b.Npc.IsDead()) continue;
-                    if (b.Tipo == TipoBot.Quieto) continue; // los quietos no se mueven
+                    if (b.Tipo == TipoBot.Quieto) continue;
 
-                    // Maximo 20 pasos por segundo y NPC (los de lejos, menos). Si el servidor va justo,
-                    // factorCarga alarga todos los intervalos automaticamente.
-                    float intervalo = EsMini(b.Tipo) ? 0f : 0.05f * Mathf.Max(1, b.Lod) * factorCarga;
+                    // Cerca: 20 pasos/s; distancia media: 10; lejos: 5. Nunca se degrada
+                    // automaticamente por carga, evitando que el movimiento pierda regularidad.
+                    float intervalo = EsMini(b.Tipo) ? 0f : 0.05f * Mathf.Max(1, b.Lod);
                     float dtBot = ahora - b.UltimoMov;
                     if (dtBot < intervalo) continue;
 
                     b.UltimoMov = ahora;
                     if (dtBot > 0.25f) dtBot = 0.25f;
 
-                    // Un error en un NPC no debe repetirse en cada frame (eso bloquea el servidor):
-                    // se retira ese NPC y se avisa con el detalle
                     try
                     {
                         if (EsMini(b.Tipo)) MoverMini(b, dtBot, i, ahora);
@@ -1473,12 +1451,7 @@ namespace Oxide.Plugins
                             PrintError("Demasiados errores con los minihelicópteros: se ponen a 0.");
                         }
                     }
-
                 }
-
-                // Carga adaptativa: si se agota el presupuesto se piensa menos a menudo; si sobra, se recupera
-                if (corteDePresupuesto) factorCarga = Mathf.Min(factorCarga * 1.25f, 8f);
-                else if (reloj.Elapsed.TotalMilliseconds < PresupuestoMs * 0.5) factorCarga = Mathf.Max(1f, factorCarga * 0.98f);
             }
             catch (Exception ex)
             {
@@ -1709,15 +1682,11 @@ namespace Oxide.Plugins
         // Cuantas partes del cuerpo (cabeza, pecho, pies) se ven desde el ojo del jugador: 0 a 3
         private int PartesVisibles(Vector3 ojo, Vector3 punto)
         {
+            // Tres comprobaciones explicitas: evita crear un array nuevo por cada punto probado.
             int visibles = 0;
-            float[] alturas = { 1.6f, 1.0f, 0.3f };
-
-            for (int i = 0; i < alturas.Length; i++)
-            {
-                Vector3 parte = punto + Vector3.up * alturas[i];
-                if (!Physics.Linecast(ojo, parte, maskVuelo, QueryTriggerInteraction.Ignore)) visibles++;
-            }
-
+            if (!Physics.Linecast(ojo, punto + Vector3.up * 1.6f, maskVuelo, QueryTriggerInteraction.Ignore)) visibles++;
+            if (!Physics.Linecast(ojo, punto + Vector3.up * 1.0f, maskVuelo, QueryTriggerInteraction.Ignore)) visibles++;
+            if (!Physics.Linecast(ojo, punto + Vector3.up * 0.3f, maskVuelo, QueryTriggerInteraction.Ignore)) visibles++;
             return visibles;
         }
 
@@ -2099,8 +2068,18 @@ namespace Oxide.Plugins
                 return null;
             }
 
-            var disponibles = new List<OutfitSet>(outfits.Values);
-            OutfitSet elegido = disponibles[UnityEngine.Random.Range(0, disponibles.Count)];
+            int indiceElegido = UnityEngine.Random.Range(0, outfits.Count);
+            OutfitSet elegido = null;
+            int indiceActual = 0;
+            foreach (OutfitSet conjunto in outfits.Values)
+            {
+                if (indiceActual++ == indiceElegido)
+                {
+                    elegido = conjunto;
+                    break;
+                }
+            }
+            if (elegido == null) return null;
 
             Item arma = null;
 
@@ -2130,9 +2109,7 @@ namespace Oxide.Plugins
 
         #region Movimiento de los NPC
 
-        private const float PresupuestoMs = 2f; // tiempo maximo por frame que se gasta moviendo NPC
-        private const int MaxRedPorFrame = 2;   // actualizaciones de red (caras) permitidas por frame
-        private float factorCarga = 1f;         // 1 = normal; mas alto = los NPC piensan menos veces
+        private const int MaxRedPorFrame = 2;   // limite de actualizaciones completas de red por frame
         private int redFrame;
 
         private void ElegirMeta(Bot b, Vector3 pos)
