@@ -7,7 +7,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Arena", "SCR98", "2.4.0")]
+    [Info("Arena", "SCR98", "2.4.4")]
     [Description("Arena de NPC con aspecto de jugador que corren y esquivan obstáculos. Todo se controla desde un panel.")]
     class Arena : RustPlugin
     {
@@ -20,6 +20,7 @@ namespace Oxide.Plugins
         private const string UiVivos = "Arena.Vivos";
         private const string UiMarcador = "Arena.Marcador";
         private const string UiVida = "Arena.Vida";
+        private const string UiCapaCajas = "Arena.CapaCajas"; // capa vacia bajo el contenido del panel: aqui van los cuadros mientras el panel esta abierto
         private const string Prefijo = "<color=#f78a1f>[Arena]</color> ";
 
         // Prefab de jugador normal: el NPC se ve como un personaje, no como un científico
@@ -89,9 +90,9 @@ namespace Oxide.Plugins
             public bool ShowHitDistance = true;    // marcador con la distancia al NPC al que aciertas
             public int HitCorner = 1;              // 0 arriba izq. | 1 arriba der. | 2 abajo der. | 3 abajo izq.
             public int HitSlot = 0;                // 0 = en la esquina | 1 = al lado (hacia dentro en horizontal) | 2 = debajo/encima (hacia dentro en vertical)
-            public bool ShowHealth = true;         // cuadro con la vida del NPC al que aciertas
+            public bool ShowHealth = false;        // cuadro con la vida del NPC al que aciertas
             public int HealthCorner = 1;           // igual que HitCorner
-            public int HealthSlot = 1;             // igual que HitSlot (por defecto: a la izquierda del de distancia)
+            public int HealthSlot = 2;             // igual que HitSlot (por defecto: debajo del de distancia)
             public bool HealthColorBackground = false; // false: el TEXTO cambia de color (fondo blanco) | true: cambia el FONDO y el texto es siempre blanco
             public bool RemoveAnimals = true;      // elimina los animales que haya dentro de la arena (mientras esta activa)
             public int ConfigVersion = 0;          // para migrar ajustes de versiones anteriores
@@ -380,6 +381,7 @@ namespace Oxide.Plugins
             abiertos.Remove(player.userID);
             ultimoVivos.Remove(player.userID);
             textoMarcador.Remove(player.userID);
+            conGolpe.Remove(player.userID);
             datosVida.Remove(player.userID);
             golpeObjetivo.Remove(player.userID);
             golpeObjetivoId.Remove(player.userID);
@@ -553,6 +555,8 @@ namespace Oxide.Plugins
 
         private readonly Dictionary<ulong, Timer> timersMarcador = new Dictionary<ulong, Timer>();
         private readonly Dictionary<ulong, string> textoMarcador = new Dictionary<ulong, string>();
+        // Jugadores que ya han acertado a un NPC en esta arena: desde ese primer golpe los cuadros se quedan hasta detenerla
+        private readonly HashSet<ulong> conGolpe = new HashSet<ulong>();
         private readonly Dictionary<ulong, DatosVida> datosVida = new Dictionary<ulong, DatosVida>();
         private readonly Dictionary<ulong, BasePlayer> golpeObjetivo = new Dictionary<ulong, BasePlayer>();
         private readonly Dictionary<ulong, float> golpeDistancia = new Dictionary<ulong, float>();
@@ -586,13 +590,20 @@ namespace Oxide.Plugins
             return vida ? config.ShowHealth : config.ShowHitDistance;
         }
 
-        // Primer sitio libre, empezando por la misma esquina que el preferido
+        // Primer sitio libre. Orden: el preferido, luego vertical (debajo/encima), luego horizontal (al lado),
+        // luego la esquina y, si nada sirve, otra esquina
         private int PosLibre(int preferida, int ocupada)
         {
             int esquina = preferida / 3;
-            for (int k = 0; k < 3; k++)
+            int[] orden = { preferida % 3, 2, 1, 0 };
+            for (int k = 0; k < orden.Length; k++)
             {
-                int p = esquina * 3 + (preferida % 3 + k) % 3;
+                int p = esquina * 3 + orden[k];
+                if (p != ocupada) return p;
+            }
+            for (int c = 1; c < 4; c++)
+            {
+                int p = ((esquina + c) % 4) * 3 + preferida % 3;
                 if (p != ocupada) return p;
             }
             return preferida;
@@ -665,10 +676,12 @@ namespace Oxide.Plugins
 
             string fondo = nombre + ".Fondo";
 
-            // Normalmente en "Overlay" (por encima de la vida, el inventario y el resto de la interfaz).
-            // Con el panel de Arena abierto van en "Hud", que queda por debajo del panel (que esta en "Overlay"),
-            // asi el panel siempre se ve por encima de los cuadros.
-            string capa = abiertos.Contains(jugador.userID) ? "Hud" : "Overlay";
+            // Siempre por encima de la vida, el inventario y el resto de la interfaz de Rust ("Overlay").
+            // Con el panel de Arena abierto, los cuadros van a una capa (UiCapaCajas) que se crea una sola vez
+            // junto al fondo del panel y ANTES que su contenido: asi el contenido, que se recrea en cada
+            // pulsacion, queda siempre por encima de los cuadros y nunca se ven tapando la configuracion.
+            // (Al cerrar el panel se borran con el y se vuelven a dibujar en "Overlay").
+            string capa = abiertos.Contains(jugador.userID) ? UiCapaCajas : "Overlay";
 
             var c = new CuiElementContainer();
 
@@ -776,6 +789,8 @@ namespace Oxide.Plugins
                 BasePlayer p = jugador;
                 if (p == null || !p.IsConnected) return;
 
+                conGolpe.Add(id); // a partir del primer golpe los cuadros se quedan hasta que se pare la arena
+
                 BasePlayer objetivo;
                 ulong objetivoId;
                 float distancia;
@@ -861,7 +876,10 @@ namespace Oxide.Plugins
             {
                 if (p == null || !p.IsConnected || botNpcs.Contains(p) || !TienePermiso(p)) continue;
 
-                if (MarcadorVisible())
+                // Los cuadros solo existen desde el primer golpe del jugador en esta arena
+                bool golpeo = conGolpe.Contains(p.userID);
+
+                if (golpeo && MarcadorVisible())
                 {
                     string texto;
                     if (!textoMarcador.TryGetValue(p.userID, out texto)) texto = "";
@@ -872,15 +890,16 @@ namespace Oxide.Plugins
                     CuiHelper.DestroyUi(p, UiMarcador);
                 }
 
-                if (VidaVisible()) DibujarVida(p);
+                if (golpeo && VidaVisible()) DibujarVida(p);
                 else CuiHelper.DestroyUi(p, UiVida);
             }
         }
 
-        // Vista previa al cambiar algo con la arena parada (2.5 s)
+        // Vista previa al cambiar algo con la arena parada o antes del primer golpe (2.5 s)
         private void VistaPreviaMarcador(BasePlayer jugador)
         {
-            if (arenaActiva)
+            // Con la arena activa y tras el primer golpe los cuadros ya estan fijos: solo se actualizan
+            if (arenaActiva && conGolpe.Contains(jugador.userID))
             {
                 RefrescarMarcadores();
                 return;
@@ -898,7 +917,8 @@ namespace Oxide.Plugins
 
             timersMarcador[id] = timer.Once(2.5f, () =>
             {
-                if (jugador == null || !jugador.IsConnected || arenaActiva) return;
+                if (jugador == null || !jugador.IsConnected) return;
+                if (arenaActiva && conGolpe.Contains(id)) return; // ya acerto: los cuadros se quedan
                 CuiHelper.DestroyUi(jugador, UiMarcador);
                 CuiHelper.DestroyUi(jugador, UiVida);
             });
@@ -908,6 +928,8 @@ namespace Oxide.Plugins
         private void OnPlayerSleepEnded(BasePlayer player)
         {
             if (player == null || !arenaActiva || !TienePermiso(player)) return;
+
+            if (!conGolpe.Contains(player.userID)) return; // aun no ha acertado ningun golpe
 
             if (MarcadorVisible())
             {
@@ -1128,7 +1150,9 @@ namespace Oxide.Plugins
                     abiertos.Remove(jugador.userID);
                     ultimoVivos.Remove(jugador.userID);
                     AjustarTick();
-                    VistaPreviaMarcador(jugador); // los cuadros vuelven a quedar por encima de la interfaz de Rust
+                    // Los cuadros vuelven a quedar por encima de la interfaz de Rust (solo con la arena activa;
+                    // con la arena parada no se enseña ninguna vista previa al cerrar)
+                    if (arenaActiva) RefrescarMarcadores();
                     return;
 
                 case "refrescar":
@@ -1425,11 +1449,12 @@ namespace Oxide.Plugins
 
             arenaTimer = timer.Every(0.1f, TickArena);
 
-            // El cuadro de distancia aparece en blanco hasta el primer golpe
+            // Los cuadros no aparecen hasta el primer golpe y despues se quedan hasta detener la arena
             textoMarcador.Clear();
             datosVida.Clear();
+            conGolpe.Clear();
             muertosConfirmados.Clear();
-            RefrescarMarcadores();
+            RefrescarMarcadores(); // sin golpes todavia: solo quita cuadros o vistas previas que hubiera
         }
 
         private void DetenerArena()
@@ -1470,6 +1495,7 @@ namespace Oxide.Plugins
 
             timersMarcador.Clear();
             textoMarcador.Clear();
+            conGolpe.Clear();
             datosVida.Clear();
             golpeObjetivo.Clear();
             golpeObjetivoId.Clear();
@@ -3329,10 +3355,19 @@ namespace Oxide.Plugins
                 c.Add(new CuiPanel
                 {
                     Image = { Color = ColFondo },
-                    RectTransform = { AnchorMin = "0 0", AnchorMax = "1 1" },
+                    // Offsets a cero a proposito: por defecto CuiPanel usa OffsetMax "1 1" y el panel se salia
+                    // de la pantalla, desplazando los cuadros de las esquinas de arriba y de la derecha
+                    RectTransform = { AnchorMin = "0 0", AnchorMax = "1 1", OffsetMin = "0 0", OffsetMax = "0 0" },
                     CursorEnabled = true,
                     KeyboardEnabled = true // bloquea movimiento, salto y atajos mientras el panel esta abierto
                 }, "Overlay", UiFondo);
+                // Capa transparente para los cuadros: se crea aqui, antes que el contenido, y no se recrea nunca,
+                // asi el contenido (que si se recrea) siempre queda por encima
+                c.Add(new CuiPanel
+                {
+                    Image = { Color = "0 0 0 0" },
+                    RectTransform = { AnchorMin = "0 0", AnchorMax = "1 1", OffsetMin = "0 0", OffsetMax = "0 0" }
+                }, UiFondo, UiCapaCajas);
                 abiertos.Add(jugador.userID);
             }
             AjustarTick();
@@ -3345,7 +3380,7 @@ namespace Oxide.Plugins
                 Components =
                 {
                     new CuiImageComponent { Color = ColPanel },
-                    new CuiRectTransformComponent { AnchorMin = "0.12 0.08", AnchorMax = "0.88 0.92" }
+                    new CuiRectTransformComponent { AnchorMin = "0.12 0.08", AnchorMax = "0.88 0.92", OffsetMin = "0 0", OffsetMax = "0 0" }
                 }
             });
             string main = UiContenido;
