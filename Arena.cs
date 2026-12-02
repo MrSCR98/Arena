@@ -7,7 +7,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Arena", "SCR98", "2.0.3")]
+    [Info("Arena", "SCR98", "2.0.2")]
     [Description("Arena de NPC con aspecto de jugador que corren y esquivan obstáculos. Todo se controla desde un panel.")]
     class Arena : RustPlugin
     {
@@ -19,7 +19,6 @@ namespace Oxide.Plugins
         private const string UiCardEstado = "Arena.CardEstado";
         private const string UiVivos = "Arena.Vivos";
         private const string UiMarcador = "Arena.Marcador";
-        private const string UiVida = "Arena.Vida";
         private const string Prefijo = "<color=#f78a1f>[Arena]</color> ";
 
         // Prefab de jugador normal: el NPC se ve como un personaje, no como un científico
@@ -43,13 +42,6 @@ namespace Oxide.Plugins
         private const string ColBlanco = "1 1 1 1";
         private const string ColNegro = "0 0 0 1";
         private const string ColBlancoSuave = "1 1 1 0.85";
-
-        // Salud de los bots
-        private const string ColVidaCritica = "0.90 0.12 0.12 1";   // Rojo     0-20%
-        private const string ColVidaBaja = "1.00 0.45 0.05 1";      // Naranja  21-40%
-        private const string ColVidaMedia = "1.00 0.82 0.05 1";     // Amarillo 41-60%
-        private const string ColVidaBuena = "0.55 0.78 0.20 1";     // Verde claro 61-80%
-        private const string ColVidaAlta = "0.10 0.80 0.30 1";      // Verde    81-100% (o mas)
 
         // Movimiento de los NPC
         private const float Gravedad = 20f;   // saltos secos, no flotando
@@ -88,10 +80,6 @@ namespace Oxide.Plugins
             public bool SpawnVisible = false;      // los NPC aparecen donde tu puedas verlos (y ellos a ti)
             public bool ShowHitDistance = true;    // marcador con la distancia al NPC al que aciertas
             public int HitCorner = 1;              // 0 arriba izq. | 1 arriba der. | 2 abajo der. | 3 abajo izq.
-            public int HitSlot = 0;                // 0 = en la esquina | 1 = al lado (hacia dentro en horizontal) | 2 = debajo/encima (hacia dentro en vertical)
-            public bool ShowHealth = true;         // cuadro con la vida del NPC al que aciertas
-            public int HealthCorner = 1;           // igual que HitCorner
-            public int HealthSlot = 1;             // igual que HitSlot (por defecto: a la izquierda del de distancia)
             public bool RemoveAnimals = true;      // elimina los animales que haya dentro de la arena (mientras esta activa)
             public int ConfigVersion = 0;          // para migrar ajustes de versiones anteriores
         }
@@ -171,8 +159,6 @@ namespace Oxide.Plugins
                     config.ConfigVersion = 4;
                     SaveConfig();
                 }
-
-                NormalizarCajas();
             }
             catch
             {
@@ -369,7 +355,6 @@ namespace Oxide.Plugins
             {
                 CuiHelper.DestroyUi(jugador, UiFondo);
                 CuiHelper.DestroyUi(jugador, UiMarcador);
-                CuiHelper.DestroyUi(jugador, UiVida);
             }
         }
 
@@ -378,13 +363,7 @@ namespace Oxide.Plugins
             if (player == null) return;
             abiertos.Remove(player.userID);
             ultimoVivos.Remove(player.userID);
-            textoMarcador.Remove(player.userID);
-            datosVida.Remove(player.userID);
-            golpeObjetivo.Remove(player.userID);
-            golpeObjetivoId.Remove(player.userID);
-            golpeDistancia.Remove(player.userID);
-            golpesPendientes.Remove(player.userID);
-            mueveVida.Remove(player.userID);
+            ultimoMarcador.Remove(player.userID);
 
             // Se destruye el timer de la vista previa antes de olvidarlo
             Timer previo;
@@ -401,8 +380,6 @@ namespace Oxide.Plugins
         {
             BasePlayer npc = entity as BasePlayer;
             if (npc == null || !botNpcs.Contains(npc)) return;
-
-            muertosConfirmados.Add(npc.userID);
 
             // El arma no se suelta: se quita de la barra antes de morir (solo bots de la arena)
             if (npc.inventory != null)
@@ -476,11 +453,11 @@ namespace Oxide.Plugins
                     // Animales, cientificos, Bradley y helicoptero del mapa no pueden danar a los bots
                     if (EsIaDelMapa(info.Initiator)) return true;
 
-                    // Cuadros: distancia a la que esta el NPC que acaba de recibir tu golpe y su vida
+                    // Marcador: distancia a la que esta el NPC que acaba de recibir tu golpe
                     BasePlayer atacante = info.InitiatorPlayer;
-                    if ((config.ShowHitDistance || config.ShowHealth) && atacante != null && atacante != jugador &&
+                    if (config.ShowHitDistance && atacante != null && atacante != jugador &&
                         !botNpcs.Contains(atacante) && atacante.IsConnected && TienePermiso(atacante))
-                        RegistrarGolpe(atacante, jugador);
+                        MostrarMarcador(atacante, Vector3.Distance(atacante.transform.position, jugador.transform.position));
 
                     if (config.BotsImmortal) return true;
 
@@ -504,158 +481,57 @@ namespace Oxide.Plugins
             return true;
         }
 
-        #region Cuadros de distancia y vida
-
-        // Datos del cuadro de vida de un jugador (lo ultimo que se mostro): el color es el del texto
-        private class DatosVida
-        {
-            public string Texto = "";
-            public string ColorTexto = ColNegro;
-        }
-
-        // Bots que han muerto de verdad (lo confirma el hook de muerte): solo entonces se escribe "Muerto"
-        private readonly HashSet<ulong> muertosConfirmados = new HashSet<ulong>();
-        private readonly Dictionary<ulong, ulong> golpeObjetivoId = new Dictionary<ulong, ulong>();
+        #region Marcador de distancia
 
         private readonly Dictionary<ulong, Timer> timersMarcador = new Dictionary<ulong, Timer>();
+        private readonly Dictionary<ulong, float> ultimoMarcador = new Dictionary<ulong, float>();
         private readonly Dictionary<ulong, string> textoMarcador = new Dictionary<ulong, string>();
-        private readonly Dictionary<ulong, DatosVida> datosVida = new Dictionary<ulong, DatosVida>();
-        private readonly Dictionary<ulong, BasePlayer> golpeObjetivo = new Dictionary<ulong, BasePlayer>();
-        private readonly Dictionary<ulong, float> golpeDistancia = new Dictionary<ulong, float>();
-        private readonly HashSet<ulong> golpesPendientes = new HashSet<ulong>();
-        private readonly Dictionary<ulong, bool> mueveVida = new Dictionary<ulong, bool>(); // que cuadro se esta moviendo en el panel
 
-        // ---------- Posiciones ----------
-        // Hay 12 sitios: 4 esquinas x 3 opciones (pos = esquina * 3 + opcion)
-        //   opcion 0: pegado a la esquina | 1: a su lado, hacia dentro (horizontal) | 2: debajo/encima, hacia dentro (vertical)
-
-        private int PosCaja(bool vida)
-        {
-            return vida ? config.HealthCorner * 3 + config.HealthSlot : config.HitCorner * 3 + config.HitSlot;
-        }
-
-        private void PonerPosCaja(bool vida, int pos)
-        {
-            pos = Mathf.Clamp(pos, 0, 11);
-            if (vida) { config.HealthCorner = pos / 3; config.HealthSlot = pos % 3; }
-            else { config.HitCorner = pos / 3; config.HitSlot = pos % 3; }
-        }
-
-        private bool CajaActiva(bool vida)
-        {
-            return vida ? config.ShowHealth : config.ShowHitDistance;
-        }
-
-        // Primer sitio libre, empezando por la misma esquina que el preferido
-        private int PosLibre(int preferida, int ocupada)
-        {
-            int esquina = preferida / 3;
-            for (int k = 0; k < 3; k++)
-            {
-                int p = esquina * 3 + (preferida % 3 + k) % 3;
-                if (p != ocupada) return p;
-            }
-            return preferida;
-        }
-
-        // Valores validos y sin que los dos cuadros activos coincidan en el mismo sitio
-        private void NormalizarCajas()
-        {
-            config.HitCorner = Mathf.Clamp(config.HitCorner, 0, 3);
-            config.HitSlot = Mathf.Clamp(config.HitSlot, 0, 2);
-            config.HealthCorner = Mathf.Clamp(config.HealthCorner, 0, 3);
-            config.HealthSlot = Mathf.Clamp(config.HealthSlot, 0, 2);
-
-            if (config.ShowHitDistance && config.ShowHealth && PosCaja(false) == PosCaja(true))
-                PonerPosCaja(true, PosLibre(PosCaja(true), PosCaja(false)));
-        }
-
-        // Pulsar un sitio del panel: se mueve el cuadro elegido (y se activa si estaba apagado).
-        // Si el sitio lo ocupa el otro cuadro (activo), se intercambian.
-        private void ColocarCaja(bool vida, int destino)
-        {
-            destino = Mathf.Clamp(destino, 0, 11);
-            int origen = PosCaja(vida);
-
-            if (destino != origen && CajaActiva(!vida) && PosCaja(!vida) == destino)
-                PonerPosCaja(!vida, origen);
-
-            PonerPosCaja(vida, destino);
-            if (vida) config.ShowHealth = true; else config.ShowHitDistance = true;
-
-            // Por si el origen era un sitio viejo ya ocupado por el otro cuadro
-            if (CajaActiva(!vida) && PosCaja(!vida) == destino)
-                PonerPosCaja(!vida, PosLibre(destino, destino));
-        }
-
-        // Al encender un cuadro vuelve a su sitio; si ya lo ocupa el otro, va al primer hueco libre cercano
-        private void ActivarCaja(bool vida)
-        {
-            if (vida) config.ShowHealth = true; else config.ShowHitDistance = true;
-
-            if (CajaActiva(!vida) && PosCaja(!vida) == PosCaja(vida))
-                PonerPosCaja(vida, PosLibre(PosCaja(vida), PosCaja(!vida)));
-        }
-
-        // ---------- Dibujo ----------
-
-        // Dibuja un cuadro (borde naranja, fondo y texto a elegir) en el sitio indicado.
-        // Tamano fijo en pixeles (150 x 44) con 12 px de margen: el borde mide lo mismo en cualquier pantalla.
-        // Los sitios "hacia dentro" se separan 8 px del cuadro de la esquina.
-        private void DibujarCaja(BasePlayer jugador, string nombre, string texto, int pos, string colorFondo, string colorTexto)
+        // Dibuja el cuadro (borde naranja, fondo blanco, letras negras) en la esquina elegida.
+        // Con la arena activa se queda fijo mostrando la ultima distancia (en blanco hasta el primer golpe).
+        private void DibujarMarcador(BasePlayer jugador, string texto)
         {
             if (jugador == null || !jugador.IsConnected) return;
 
-            int esquina = Mathf.Clamp(pos, 0, 11) / 3;
-            int opcion = Mathf.Clamp(pos, 0, 11) % 3;
-            int dx = opcion == 1 ? 158 : 0;
-            int dy = opcion == 2 ? 52 : 0;
-            bool derecha = esquina == 1 || esquina == 2;
-            bool abajo = esquina == 2 || esquina == 3;
+            // Tamano fijo en pixeles (150 x 44) pegado a la esquina con 12 px de margen:
+            // asi el borde tiene el mismo grosor en los cuatro lados en cualquier pantalla.
+            string anclaMin, anclaMax, offMin, offMax;
+            switch (config.HitCorner)
+            {
+                case 0: anclaMin = anclaMax = "0 1"; offMin = "12 -56"; offMax = "162 -12"; break;   // arriba izquierda
+                case 2: anclaMin = anclaMax = "1 0"; offMin = "-162 12"; offMax = "-12 56"; break;   // abajo derecha
+                case 3: anclaMin = anclaMax = "0 0"; offMin = "12 12"; offMax = "162 56"; break;     // abajo izquierda
+                default: anclaMin = anclaMax = "1 1"; offMin = "-162 -56"; offMax = "-12 -12"; break; // arriba derecha
+            }
 
-            int xMin, xMax, yMin, yMax;
-            if (derecha) { xMax = -12 - dx; xMin = xMax - 150; }
-            else { xMin = 12 + dx; xMax = xMin + 150; }
-            if (abajo) { yMin = 12 + dy; yMax = yMin + 44; }
-            else { yMax = -12 - dy; yMin = yMax - 44; }
-
-            string ancla = (derecha ? "1" : "0") + " " + (abajo ? "0" : "1");
-            string offMin = xMin.ToString(Inv) + " " + yMin.ToString(Inv);
-            string offMax = xMax.ToString(Inv) + " " + yMax.ToString(Inv);
-
-            string fondo = nombre + ".Fondo";
-
-            // Normalmente en "Overlay" (por encima de la vida, el inventario y el resto de la interfaz).
-            // Con el panel de Arena abierto van en "Hud", que queda por debajo del panel (que esta en "Overlay"),
-            // asi el panel siempre se ve por encima de los cuadros.
-            string capa = abiertos.Contains(jugador.userID) ? "Hud" : "Overlay";
+            const string Fondo = UiMarcador + ".Fondo";
 
             var c = new CuiElementContainer();
 
             // Borde naranja (el elemento exterior)
             c.Add(new CuiElement
             {
-                Name = nombre,
-                Parent = capa,
-                DestroyUi = nombre,
+                Name = UiMarcador,
+                Parent = "Overlay", // por encima de la vida, el inventario y el resto de la interfaz
+                DestroyUi = UiMarcador,
                 Components =
                 {
                     new CuiImageComponent { Color = ColNaranja },
                     new CuiRectTransformComponent
                     {
-                        AnchorMin = ancla, AnchorMax = ancla, OffsetMin = offMin, OffsetMax = offMax
+                        AnchorMin = anclaMin, AnchorMax = anclaMax, OffsetMin = offMin, OffsetMax = offMax
                     }
                 }
             });
 
-            // Fondo: ocupa todo el cuadro menos 4 px de borde por cada lado
+            // Fondo blanco: ocupa todo el cuadro menos 4 px de borde por cada lado
             c.Add(new CuiElement
             {
-                Name = fondo,
-                Parent = nombre,
+                Name = Fondo,
+                Parent = UiMarcador,
                 Components =
                 {
-                    new CuiImageComponent { Color = colorFondo },
+                    new CuiImageComponent { Color = ColBlanco },
                     new CuiRectTransformComponent
                     {
                         AnchorMin = "0 0", AnchorMax = "1 1", OffsetMin = "4 4", OffsetMax = "-4 -4"
@@ -663,10 +539,10 @@ namespace Oxide.Plugins
                 }
             });
 
-            // Texto centrado en el fondo
+            // Texto negro centrado en el fondo blanco
             c.Add(new CuiElement
             {
-                Parent = fondo,
+                Parent = Fondo,
                 Components =
                 {
                     new CuiTextComponent
@@ -674,7 +550,7 @@ namespace Oxide.Plugins
                         Text = texto,
                         FontSize = 20,
                         Align = TextAnchor.MiddleCenter,
-                        Color = colorTexto,
+                        Color = ColNegro,
                         Font = FuenteNegrita
                     },
                     new CuiRectTransformComponent { AnchorMin = "0 0", AnchorMax = "1 1" }
@@ -684,100 +560,22 @@ namespace Oxide.Plugins
             CuiHelper.AddUi(jugador, c);
         }
 
-        private void DibujarMarcador(BasePlayer jugador, string texto)
+        // Golpe a un NPC: se guarda y se muestra la distancia
+        private void MostrarMarcador(BasePlayer jugador, float distancia)
         {
-            DibujarCaja(jugador, UiMarcador, texto, PosCaja(false), ColBlanco, ColNegro);
-        }
+            if (jugador == null || !jugador.IsConnected) return;
 
-        private void DibujarVida(BasePlayer jugador)
-        {
-            DatosVida d;
-            if (!datosVida.TryGetValue(jugador.userID, out d)) d = new DatosVida(); // en blanco hasta el primer golpe
-            DibujarCaja(jugador, UiVida, d.Texto, PosCaja(true), ColBlanco, d.ColorTexto);
-        }
-
-        // ---------- Golpes ----------
-
-        // Un golpe a un NPC: se apunta el objetivo y la distancia, y la vida se lee en el siguiente tick
-        // (este hook se ejecuta ANTES de aplicar el dano, asi se ve la vida ya descontada).
-        // Con escopetas o armas automaticas llegan muchos golpes seguidos: solo se dibuja una vez por tick.
-        private void RegistrarGolpe(BasePlayer jugador, BasePlayer bot)
-        {
             ulong id = jugador.userID;
-            golpeObjetivo[id] = bot;
-            golpeObjetivoId[id] = bot.userID;
-            golpeDistancia[id] = Vector3.Distance(jugador.transform.position, bot.transform.position);
+            float ahora = Time.realtimeSinceStartup;
 
-            if (!golpesPendientes.Add(id)) return;
+            // Con armas automaticas o escopetas llegan muchos golpes seguidos: se limita la frecuencia
+            float ultimo;
+            if (ultimoMarcador.TryGetValue(id, out ultimo) && ahora - ultimo < 0.05f) return;
+            ultimoMarcador[id] = ahora;
 
-            NextTick(() =>
-            {
-                golpesPendientes.Remove(id);
-
-                BasePlayer p = jugador;
-                if (p == null || !p.IsConnected) return;
-
-                BasePlayer objetivo;
-                ulong objetivoId;
-                float distancia;
-                if (!golpeObjetivo.TryGetValue(id, out objetivo)) return;
-                if (!golpeObjetivoId.TryGetValue(id, out objetivoId)) return;
-                if (!golpeDistancia.TryGetValue(id, out distancia)) return;
-
-                if (config.ShowHitDistance)
-                {
-                    string texto = distancia.ToString("0.0", Inv) + " m";
-                    textoMarcador[id] = texto;
-                    DibujarMarcador(p, texto);
-                }
-
-                if (config.ShowHealth)
-                {
-                    DatosVida d = CalcularVida(objetivo, objetivoId);
-                    if (d != null) // si no se sabe con certeza, el cuadro no cambia
-                    {
-                        datosVida[id] = d;
-                        DibujarVida(p);
-                    }
-                }
-            });
-        }
-
-        // Vida real del NPC, sin redondear (hasta 2 decimales; un bot vivo nunca se ve como 0).
-        // "Muerto" solo si el hook de muerte lo confirmo o su vida es exactamente 0 (o menos).
-        // El color (del texto) sale del porcentaje respecto a su vida MAXIMA real.
-        // Si el bot ya no existe y no consta que haya muerto, devuelve null y el cuadro no se toca.
-        private DatosVida CalcularVida(BasePlayer bot, ulong botId)
-        {
-            var d = new DatosVida();
-
-            bool existe = bot != null && !bot.IsDestroyed;
-
-            if (muertosConfirmados.Contains(botId) || (existe && bot.health <= 0f))
-            {
-                d.Texto = "Muerto";
-                d.ColorTexto = ColVidaCritica;
-                return d;
-            }
-
-            if (!existe) return null;
-
-            float vida = bot.health;
-            float max = bot.MaxHealth();
-            if (max <= 0f) max = 100f;
-            float pct = vida / max * 100f;
-
-            string num = vida.ToString("0.##", Inv);
-            if (num == "0") num = vida.ToString("0.######", Inv);
-            d.Texto = num + " Vida";
-
-            if (pct <= 20f) d.ColorTexto = ColVidaCritica;
-            else if (pct <= 40f) d.ColorTexto = ColVidaBaja;
-            else if (pct <= 60f) d.ColorTexto = ColVidaMedia;
-            else if (pct <= 80f) d.ColorTexto = ColVidaBuena;
-            else d.ColorTexto = ColVidaAlta;
-
-            return d;
+            string texto = distancia.ToString("0.0", Inv) + " m";
+            textoMarcador[id] = texto;
+            DibujarMarcador(jugador, texto);
         }
 
         private bool MarcadorVisible()
@@ -785,12 +583,7 @@ namespace Oxide.Plugins
             return arenaActiva && config.ShowHitDistance;
         }
 
-        private bool VidaVisible()
-        {
-            return arenaActiva && config.ShowHealth;
-        }
-
-        // Pone o quita los cuadros a todos los jugadores con permiso segun el estado actual
+        // Pone o quita el cuadro a todos los jugadores con permiso segun el estado actual
         private void RefrescarMarcadores()
         {
             foreach (BasePlayer p in BasePlayer.activePlayerList)
@@ -807,26 +600,19 @@ namespace Oxide.Plugins
                 {
                     CuiHelper.DestroyUi(p, UiMarcador);
                 }
-
-                if (VidaVisible()) DibujarVida(p);
-                else CuiHelper.DestroyUi(p, UiVida);
             }
         }
 
-        // Vista previa al cambiar algo con la arena parada (2.5 s)
+        // Vista previa al cambiar la esquina con la arena parada (2.5 s)
         private void VistaPreviaMarcador(BasePlayer jugador)
         {
-            if (arenaActiva)
+            if (MarcadorVisible())
             {
                 RefrescarMarcadores();
                 return;
             }
 
-            CuiHelper.DestroyUi(jugador, UiMarcador);
-            CuiHelper.DestroyUi(jugador, UiVida);
-
-            if (config.ShowHitDistance) DibujarMarcador(jugador, "123.4 m");
-            if (config.ShowHealth) DibujarCaja(jugador, UiVida, "73.5 Vida", PosCaja(true), ColBlanco, ColVidaBuena);
+            DibujarMarcador(jugador, "123.4 m");
 
             ulong id = jugador.userID;
             Timer previo;
@@ -834,25 +620,19 @@ namespace Oxide.Plugins
 
             timersMarcador[id] = timer.Once(2.5f, () =>
             {
-                if (jugador == null || !jugador.IsConnected || arenaActiva) return;
-                CuiHelper.DestroyUi(jugador, UiMarcador);
-                CuiHelper.DestroyUi(jugador, UiVida);
+                if (jugador != null && jugador.IsConnected && !MarcadorVisible())
+                    CuiHelper.DestroyUi(jugador, UiMarcador);
             });
         }
 
-        // Al reaparecer los cuadros se vuelven a poner
+        // Al reaparecer el cuadro se vuelve a poner
         private void OnPlayerSleepEnded(BasePlayer player)
         {
-            if (player == null || !arenaActiva || !TienePermiso(player)) return;
+            if (player == null || !MarcadorVisible() || !TienePermiso(player)) return;
 
-            if (MarcadorVisible())
-            {
-                string texto;
-                if (!textoMarcador.TryGetValue(player.userID, out texto)) texto = "";
-                DibujarMarcador(player, texto);
-            }
-
-            if (VidaVisible()) DibujarVida(player);
+            string texto;
+            if (!textoMarcador.TryGetValue(player.userID, out texto)) texto = "";
+            DibujarMarcador(player, texto);
         }
 
         #endregion
@@ -1064,7 +844,6 @@ namespace Oxide.Plugins
                     abiertos.Remove(jugador.userID);
                     ultimoVivos.Remove(jugador.userID);
                     AjustarTick();
-                    VistaPreviaMarcador(jugador); // los cuadros vuelven a quedar por encima de la interfaz de Rust
                     return;
 
                 case "refrescar":
@@ -1110,33 +889,20 @@ namespace Oxide.Plugins
                     break;
 
                 case "marcador":
-                    if (config.ShowHitDistance) config.ShowHitDistance = false;
-                    else ActivarCaja(false);
+                    config.ShowHitDistance = !config.ShowHitDistance;
                     SaveConfig();
-                    VistaPreviaMarcador(jugador);
+                    if (config.ShowHitDistance) VistaPreviaMarcador(jugador);
+                    else RefrescarMarcadores();
                     break;
 
-                case "vida":
-                    if (config.ShowHealth) config.ShowHealth = false;
-                    else ActivarCaja(true);
-                    SaveConfig();
-                    VistaPreviaMarcador(jugador);
-                    break;
-
-                case "mover":
-                    mueveVida[jugador.userID] = a1 == "v";
-                    break;
-
-                case "caja":
+                case "esquina":
                     {
-                        int pos;
-                        if (int.TryParse(a1, out pos))
+                        int esq;
+                        if (int.TryParse(a1, out esq))
                         {
-                            bool vida;
-                            mueveVida.TryGetValue(jugador.userID, out vida);
-                            ColocarCaja(vida, pos);
+                            config.HitCorner = Mathf.Clamp(esq, 0, 3);
                             SaveConfig();
-                            VistaPreviaMarcador(jugador);
+                            VistaPreviaMarcador(jugador); // cuadro en la nueva esquina
                         }
                     }
                     break;
@@ -1355,8 +1121,6 @@ namespace Oxide.Plugins
 
             // El cuadro de distancia aparece en blanco hasta el primer golpe
             textoMarcador.Clear();
-            datosVida.Clear();
-            muertosConfirmados.Clear();
             RefrescarMarcadores();
         }
 
@@ -1390,26 +1154,20 @@ namespace Oxide.Plugins
 
         // Al detener la arena el jugador vuelve a su estado normal:
         //  - inmortalidad, municion infinita y sin desgaste dependen de arenaActiva (ya quedan sin efecto)
-        //  - se quitan los cuadros de distancia y vida, su vista previa y los datos guardados del ultimo golpe
+        //  - se quita el cuadro de distancia, su vista previa y los datos guardados de la ultima distancia
         private void LimpiarEstadosJugadores()
         {
             foreach (var t in timersMarcador.Values)
                 if (t != null && !t.Destroyed) t.Destroy();
 
             timersMarcador.Clear();
+            ultimoMarcador.Clear();
             textoMarcador.Clear();
-            datosVida.Clear();
-            golpeObjetivo.Clear();
-            golpeObjetivoId.Clear();
-            golpeDistancia.Clear();
-            golpesPendientes.Clear();
-            muertosConfirmados.Clear();
 
             foreach (BasePlayer p in BasePlayer.activePlayerList)
             {
                 if (p == null || !p.IsConnected) continue;
                 CuiHelper.DestroyUi(p, UiMarcador);
-                CuiHelper.DestroyUi(p, UiVida);
             }
         }
 
@@ -3331,7 +3089,7 @@ namespace Oxide.Plugins
                 0.79f, 0.01f, 0.97f, 0.09f, 10);
 
             // ---------- Tarjeta CONJUNTOS DE ROPA ----------
-            string ropa = Panel(c, main, ColTarjeta, 0.02f, 0.03f, 0.56f, 0.36f);
+            string ropa = Panel(c, main, ColTarjeta, 0.02f, 0.03f, 0.72f, 0.36f);
             Etiqueta(c, ropa, "CONJUNTOS DE ROPA", 13, ColNaranja, TextAnchor.MiddleLeft, 0.02f, 0.88f, 0.4f, 0.98f, true);
             Etiqueta(c, ropa, "Cada NPC se viste con uno al azar", 11, ColSuave, TextAnchor.MiddleRight,
                 0.4f, 0.88f, 0.98f, 0.98f);
@@ -3371,63 +3129,25 @@ namespace Oxide.Plugins
                         0.80f, 0.02f, 0.98f, 0.10f);
             }
 
-            // ---------- Tarjeta CUADROS DE DISTANCIA Y VIDA ----------
-            bool moviendoVida;
-            mueveVida.TryGetValue(jugador.userID, out moviendoVida);
+            // ---------- Tarjeta MARCADOR DE DISTANCIA ----------
+            string marc = Panel(c, main, ColTarjeta, 0.73f, 0.03f, 0.98f, 0.36f);
+            Etiqueta(c, marc, "MARCADOR DE DISTANCIA", 13, ColNaranja, TextAnchor.MiddleCenter, 0.03f, 0.88f, 0.97f, 0.98f, true);
+            Interruptor(c, marc, "Mostrar distancia", "arena.ui marcador", config.ShowHitDistance,
+                0.06f, 0.70f, 0.94f, 0.85f, 12);
 
-            string marc = Panel(c, main, ColTarjeta, 0.57f, 0.03f, 0.98f, 0.36f);
-            Etiqueta(c, marc, "DISTANCIA Y VIDA", 13, ColNaranja, TextAnchor.MiddleCenter, 0.03f, 0.88f, 0.97f, 0.98f, true);
-            Interruptor(c, marc, "Distancia", "arena.ui marcador", config.ShowHitDistance, 0.04f, 0.69f, 0.46f, 0.85f, 12);
-            Interruptor(c, marc, "Vida", "arena.ui vida", config.ShowHealth, 0.04f, 0.50f, 0.46f, 0.66f, 12);
-            Etiqueta(c, marc, "Elige cuál mover y pulsa un sitio", 10, ColSuave, TextAnchor.MiddleCenter,
-                0.03f, 0.38f, 0.47f, 0.48f);
-            Boton(c, marc, "MOVER DISTANCIA", "arena.ui mover d", !moviendoVida, 0.04f, 0.21f, 0.46f, 0.36f, 11);
-            Boton(c, marc, "MOVER VIDA", "arena.ui mover v", moviendoVida, 0.04f, 0.04f, 0.46f, 0.19f, 11);
-
-            // Pantalla en miniatura: 12 sitios (3 por esquina). Se pulsa donde quieres el cuadro elegido
-            string pantalla = Panel(c, marc, ColApagado, 0.51f, 0.05f, 0.97f, 0.86f);
-            Etiqueta(c, pantalla, "Tu pantalla", 10, ColSuave, TextAnchor.MiddleCenter, 0.26f, 0.38f, 0.74f, 0.62f);
-
-            int posElegido = CajaActiva(moviendoVida) ? PosCaja(moviendoVida) : -1;
-            int posOtro = CajaActiva(!moviendoVida) ? PosCaja(!moviendoVida) : -1;
-            string nombreElegido = moviendoVida ? "VIDA" : "DIST";
-            string nombreOtro = moviendoVida ? "DIST" : "VIDA";
-
-            for (int pos = 0; pos < 12; pos++)
-            {
-                int col, fila;
-                CeldaCaja(pos, out col, out fila);
-
-                float cx0 = col * 0.25f + 0.012f;
-                float cx1 = (col + 1) * 0.25f - 0.012f;
-                float cy1 = 1f - fila * 0.25f - 0.012f;
-                float cy0 = 1f - (fila + 1) * 0.25f + 0.012f;
-                string cmd = "arena.ui caja " + pos;
-
-                if (pos == posElegido)
-                    Boton(c, pantalla, nombreElegido, cmd, true, cx0, cy0, cx1, cy1, 10);
-                else if (pos == posOtro)
-                    Boton(c, pantalla, nombreOtro, cmd, false, cx0, cy0, cx1, cy1, 10, ColBlanco, ColTexto);
-                else
-                    Boton(c, pantalla, "", cmd, false, cx0, cy0, cx1, cy1, 10);
-            }
+            // Pantalla en miniatura: se pulsa la esquina donde quieres el cuadro
+            string pantalla = Panel(c, marc, ColApagado, 0.10f, 0.06f, 0.90f, 0.64f);
+            Etiqueta(c, pantalla, "Elige la esquina", 10, ColSuave, TextAnchor.MiddleCenter, 0.30f, 0.35f, 0.70f, 0.65f);
+            Boton(c, pantalla, config.HitCorner == 0 ? "AQUÍ" : "", "arena.ui esquina 0", config.HitCorner == 0,
+                0.03f, 0.60f, 0.30f, 0.94f, 10);
+            Boton(c, pantalla, config.HitCorner == 1 ? "AQUÍ" : "", "arena.ui esquina 1", config.HitCorner == 1,
+                0.70f, 0.60f, 0.97f, 0.94f, 10);
+            Boton(c, pantalla, config.HitCorner == 2 ? "AQUÍ" : "", "arena.ui esquina 2", config.HitCorner == 2,
+                0.70f, 0.06f, 0.97f, 0.40f, 10);
+            Boton(c, pantalla, config.HitCorner == 3 ? "AQUÍ" : "", "arena.ui esquina 3", config.HitCorner == 3,
+                0.03f, 0.06f, 0.30f, 0.40f, 10);
 
             CuiHelper.AddUi(jugador, c);
-        }
-
-        // Columna y fila (0-3, fila 0 = arriba) de cada sitio en la pantalla en miniatura
-        private static void CeldaCaja(int pos, out int col, out int fila)
-        {
-            int esquina = pos / 3;
-            int opcion = pos % 3;
-            bool derecha = esquina == 1 || esquina == 2;
-            bool abajo = esquina == 2 || esquina == 3;
-
-            col = derecha ? 3 : 0;
-            fila = abajo ? 3 : 0;
-
-            if (opcion == 1) col += derecha ? -1 : 1;     // al lado, hacia dentro
-            else if (opcion == 2) fila += abajo ? -1 : 1; // debajo/encima, hacia dentro
         }
 
         #endregion
