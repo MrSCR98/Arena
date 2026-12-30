@@ -3,13 +3,12 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Oxide.Core;
-using Oxide.Core.Plugins;
 using Oxide.Game.Rust.Cui;
 using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Arena", "SCR98", "2.5.9")]
+    [Info("Arena", "SCR98", "2.6.3")]
     [Description("Arena de NPC con aspecto de jugador que corren y esquivan obstáculos. Todo se controla desde un panel.")]
     class Arena : RustPlugin
     {
@@ -1125,16 +1124,10 @@ namespace Oxide.Plugins
         private const string MunicionOculta = "arena.municion";
         private const int HuecosVisibles = 24;
 
-        [PluginReference] private Plugin Construir;
-
         private bool MunicionInfinita(BasePlayer p)
         {
             if (!arenaActiva || !config.InfinitePlayerAmmo) return false;
-            if (p == null || botNpcs.Contains(p) || !TienePermiso(p)) return false;
-
-            // Si Construir ya le da munición infinita a este jugador, lo lleva él (así no se duplica nada)
-            object otro = Construir?.Call("Infinito", p);
-            return !(otro is bool && (bool)otro);
+            return p != null && !botNpcs.Contains(p) && TienePermiso(p);
         }
 
         // ---------- Lanzables ----------
@@ -1247,6 +1240,9 @@ namespace Oxide.Plugins
             return Inventario(p).Where(i => i.info == def).Sum(i => i.amount);
         }
 
+        // Segundos desde que el arma sale de la mano hasta que aparece la nueva
+        private const float EsperaReposicion = 0.25f;
+
         private void VigilarArmas(BasePlayer p)
         {
             if (p == null || p.inventory == null) return;
@@ -1269,18 +1265,7 @@ namespace Oxide.Plugins
             {
                 bool bumeran = vuelo.Def.shortname == "boomerang";
 
-                // El bumerán ha vuelto solo: se selecciona
-                if (bumeran && Unidades(p, vuelo.Def) >= vuelo.Habia)
-                {
-                    armasEnVuelo.Remove(vuelo);
-                    Seleccionar(p, p.inventory.containerBelt.itemList.FirstOrDefault(i => i.info == vuelo.Def));
-                    continue;
-                }
-
-                // En cuanto está en el suelo o clavada (ha dado en algo) se repone; si no, al pasar el tiempo máximo
-                float pasado = Time.realtimeSinceStartup - vuelo.Lanzada;
-                bool haCaido = vuelo.Objeto.IsValid() && vuelo.Objeto.uid == vuelo.Uid && vuelo.Objeto.GetWorldEntity() != null;
-                if (!(haCaido && pasado >= 0.2f) && pasado < (bumeran ? 4f : 0.5f)) continue;
+                if (Time.realtimeSinceStartup - vuelo.Lanzada < EsperaReposicion) continue;
                 armasEnVuelo.Remove(vuelo);
 
                 // Lo que quedó en el suelo vale 1, para que al recogerlo no se multipliquen
@@ -1313,7 +1298,7 @@ namespace Oxide.Plugins
         // Si el bumerán original vuelve cuando ya se ha repuesto, se quita para no tener dos
         private void QuitarSiVuelve(BasePlayer p, ItemId uid)
         {
-            timer.Repeat(0.25f, 40, () =>
+            timer.Repeat(0.25f, 60, () =>
             {
                 if (p == null || p.inventory == null) return;
                 var vuelto = Inventario(p).FirstOrDefault(i => i.uid == uid);
@@ -1344,6 +1329,7 @@ namespace Oxide.Plugins
                 if (activo == null) p.UpdateActiveItem(item.uid);
                 p.ClientRPC(RpcTarget.Player("SetActiveBeltSlot", p), item.position, item.uid);
             };
+            poner();
             timer.Once(0.2f, poner);
             timer.Once(0.6f, poner); // por si el juego lo guarda después
         }
@@ -1507,24 +1493,6 @@ namespace Oxide.Plugins
             {
                 RellenarLanzables(p);
                 Seleccionar(p, lanzado);
-            });
-
-            // Construir, si está activo, añade además una unidad suelta en otro hueco: se quita
-            object otro = Construir?.Call("Infinito", p);
-            if (def == null || !(otro is bool && (bool)otro)) return;
-
-            var habia = Inventario(p).ToDictionary(i => i.uid, i => i.amount);
-            timer.Once(0.2f, () =>
-            {
-                if (p == null || p.IsDead() || p.inventory == null) return;
-                foreach (var i in Inventario(p))
-                {
-                    if (i.info != def) continue;
-                    int antes;
-                    if (!habia.TryGetValue(i.uid, out antes)) { i.RemoveFromContainer(); i.Remove(); }
-                    else if (i.amount > antes && !marcas.ContainsKey(i)) { i.amount = antes; i.MarkDirty(); }
-                }
-                ItemManager.DoRemoves();
             });
         }
 
