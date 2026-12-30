@@ -1,13 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using Oxide.Core;
+using Oxide.Core.Plugins;
 using Oxide.Game.Rust.Cui;
 using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Arena", "SCR98", "2.4.4")]
+    [Info("Arena", "SCR98", "2.5.9")]
     [Description("Arena de NPC con aspecto de jugador que corren y esquivan obstáculos. Todo se controla desde un panel.")]
     class Arena : RustPlugin
     {
@@ -338,6 +340,22 @@ namespace Oxide.Plugins
             LimpiarRestos();
             timer.Every(1f, MantenerJugadores);
 
+            // Limpia munición oculta que hubiera quedado guardada de un cierre anterior
+            foreach (BasePlayer p in BasePlayer.activePlayerList) QuitarMunicionOculta(p);
+            foreach (BasePlayer p in BasePlayer.sleepingPlayerList) QuitarMunicionOculta(p);
+
+            // Detecta las armas arrojadas y las repone
+            timer.Every(0.1f, () =>
+            {
+                foreach (BasePlayer p in BasePlayer.activePlayerList) VigilarArmas(p);
+            });
+
+            // Repone la munición oculta según el arma en la mano y la retira cuando ya no toca
+            timer.Every(1f, () =>
+            {
+                foreach (BasePlayer p in BasePlayer.activePlayerList) SincronizarMunicion(p);
+            });
+
             // Lista de animales del mapa (una sola busqueda; despues se mantiene con OnEntitySpawned)
             EscanearAnimales();
         }
@@ -369,6 +387,8 @@ namespace Oxide.Plugins
 
             foreach (var jugador in BasePlayer.activePlayerList)
             {
+                QuitarMunicionOculta(jugador);
+                RestaurarLanzables(jugador);
                 CuiHelper.DestroyUi(jugador, UiFondo);
                 CuiHelper.DestroyUi(jugador, UiMarcador);
                 CuiHelper.DestroyUi(jugador, UiVida);
@@ -378,6 +398,8 @@ namespace Oxide.Plugins
         private void OnPlayerDisconnected(BasePlayer player, string reason)
         {
             if (player == null) return;
+            QuitarMunicionOculta(player);
+            RestaurarLanzables(player);
             abiertos.Remove(player.userID);
             ultimoVivos.Remove(player.userID);
             textoMarcador.Remove(player.userID);
@@ -1097,19 +1119,420 @@ namespace Oxide.Plugins
             amount = 0f;
         }
 
+        // ---------- Munición infinita ----------
+        // La rueda de la R la dibuja el cliente con lo que cree que llevas. Se guarda un montón de cada
+        // munición compatible en huecos por encima de los 24 visibles del inventario.
+        private const string MunicionOculta = "arena.municion";
+        private const int HuecosVisibles = 24;
+
+        [PluginReference] private Plugin Construir;
+
+        private bool MunicionInfinita(BasePlayer p)
+        {
+            if (!arenaActiva || !config.InfinitePlayerAmmo) return false;
+            if (p == null || botNpcs.Contains(p) || !TienePermiso(p)) return false;
+
+            // Si Construir ya le da munición infinita a este jugador, lo lleva él (así no se duplica nada)
+            object otro = Construir?.Call("Infinito", p);
+            return !(otro is bool && (bool)otro);
+        }
+
+        // ---------- Lanzables ----------
+        // C4, molotov, granadas, etc.: en el cinturón se mantienen en 10 como mínimo (o en su número si es mayor).
+        // Al salir del cinturón vuelven a la cantidad real.
+        private const int MinimoLanzables = 10;
+
+        private class Marca
+        {
+            public ulong Dueno;
+            public ItemId Uid;
+            public int Real, Fija; // Real: lo que de verdad tiene. Fija: lo que se muestra en el cinturón
+        }
+
+        private readonly Dictionary<Item, Marca> marcas = new Dictionary<Item, Marca>();
+
+        private bool LanzablesInfinitos(BasePlayer p)
+        {
+            return arenaActiva && config.InfinitePlayerAmmo && p != null && !botNpcs.Contains(p) && TienePermiso(p);
+        }
+
+        private static List<Item> Inventario(BasePlayer p)
+        {
+            return p.inventory.containerBelt.itemList.Concat(p.inventory.containerMain.itemList).ToList();
+        }
+
+        private void RellenarLanzables(BasePlayer p)
+        {
+            if (p == null || p.inventory == null || p.IsDead() || !LanzablesInfinitos(p)) return;
+            var cinturon = p.inventory.containerBelt;
+
+            // Lo que haya salido del cinturón recupera su cantidad
+            foreach (var par in marcas.Where(m => m.Value.Dueno == p.userID && m.Key.parent != cinturon).ToList())
+                Desmarcar(par.Key);
+
+            foreach (var i in cinturon.itemList.ToList())
+            {
+                if (!i.IsValid() || i.amount <= 0 || !(i.GetHeldEntity() is ThrownWeapon)) continue;
+
+                Marca marca;
+                if (!marcas.TryGetValue(i, out marca) || marca.Uid != i.uid)
+                    marcas[i] = marca = new Marca { Dueno = p.userID, Uid = i.uid, Real = i.amount, Fija = i.amount };
+
+                // Si le han juntado más unidades encima, se suman a las reales
+                if (i.amount > marca.Fija) marca.Real += i.amount - marca.Fija;
+                marca.Fija = Mathf.Max(marca.Real, MinimoLanzables);
+
+                if (i.amount == marca.Fija) continue;
+                i.amount = marca.Fija;
+                i.MarkDirty();
+            }
+        }
+
+        private void Desmarcar(Item item)
+        {
+            Marca marca;
+            if (item == null || !marcas.TryGetValue(item, out marca)) return;
+            marcas.Remove(item);
+
+            if (!item.IsValid() || item.uid != marca.Uid || item.amount <= 0 || item.parent == null) return;
+            item.amount = marca.Real + Mathf.Max(0, item.amount - marca.Fija);
+            item.MarkDirty();
+        }
+
+        private void RestaurarLanzables(BasePlayer p)
+        {
+            if (p == null) return;
+            foreach (var par in marcas.Where(m => m.Value.Dueno == p.userID).ToList()) Desmarcar(par.Key);
+        }
+
+        // Antes de mover, dividir o soltar un montón se le devuelve su cantidad real, para que no se duplique
+        private object CanMoveItem(Item item, PlayerInventory inventario)
+        {
+            Olvidar(item);
+            if (item == null || !marcas.ContainsKey(item)) return null;
+            Desmarcar(item);
+            BasePlayer p = null;
+            foreach (BasePlayer jugador in BasePlayer.activePlayerList)
+                if (jugador.inventory == inventario) { p = jugador; break; }
+            NextTick(() => RellenarLanzables(p)); // si sigue en el cinturón, se vuelve a rellenar
+            return null;
+        }
+
+        private void OnItemAction(Item item, string accion, BasePlayer p)
+        {
+            Olvidar(item);
+            if (item == null || !marcas.ContainsKey(item)) return;
+            Desmarcar(item);
+            NextTick(() => RellenarLanzables(p));
+        }
+
+
+        // Cuchillos, lanzas, bumerán, etc.: se vigila el arma que se tiene en la mano. Si desaparece del
+        // inventario sin que el jugador la haya movido, es que se ha lanzado.
+        private class ArmaArrojada
+        {
+            public ulong Dueno, Skin;
+            public ItemId Uid;
+            public ItemDefinition Def;
+            public Item Objeto;
+            public int Hueco, Cantidad, Habia;
+            public float Lanzada;
+        }
+
+        private readonly Dictionary<ulong, ArmaArrojada> armaEnMano = new Dictionary<ulong, ArmaArrojada>();
+        private readonly List<ArmaArrojada> armasEnVuelo = new List<ArmaArrojada>();
+
+        private int Unidades(BasePlayer p, ItemDefinition def)
+        {
+            return Inventario(p).Where(i => i.info == def).Sum(i => i.amount);
+        }
+
+        private void VigilarArmas(BasePlayer p)
+        {
+            if (p == null || p.inventory == null) return;
+            if (p.IsDead() || p.IsSleeping() || !LanzablesInfinitos(p))
+            {
+                armaEnMano.Remove(p.userID);
+                armasEnVuelo.RemoveAll(a => a.Dueno == p.userID);
+                return;
+            }
+
+            ArmaArrojada arma;
+            if (armaEnMano.TryGetValue(p.userID, out arma) && !Inventario(p).Any(i => i.uid == arma.Uid))
+            {
+                armaEnMano.Remove(p.userID);
+                arma.Lanzada = Time.realtimeSinceStartup;
+                armasEnVuelo.Add(arma);
+            }
+
+            foreach (var vuelo in armasEnVuelo.Where(a => a.Dueno == p.userID).ToList())
+            {
+                bool bumeran = vuelo.Def.shortname == "boomerang";
+
+                // El bumerán ha vuelto solo: se selecciona
+                if (bumeran && Unidades(p, vuelo.Def) >= vuelo.Habia)
+                {
+                    armasEnVuelo.Remove(vuelo);
+                    Seleccionar(p, p.inventory.containerBelt.itemList.FirstOrDefault(i => i.info == vuelo.Def));
+                    continue;
+                }
+
+                // En cuanto está en el suelo o clavada (ha dado en algo) se repone; si no, al pasar el tiempo máximo
+                float pasado = Time.realtimeSinceStartup - vuelo.Lanzada;
+                bool haCaido = vuelo.Objeto.IsValid() && vuelo.Objeto.uid == vuelo.Uid && vuelo.Objeto.GetWorldEntity() != null;
+                if (!(haCaido && pasado >= 0.2f) && pasado < (bumeran ? 4f : 0.5f)) continue;
+                armasEnVuelo.Remove(vuelo);
+
+                // Lo que quedó en el suelo vale 1, para que al recogerlo no se multipliquen
+                if (vuelo.Objeto.IsValid() && vuelo.Objeto.uid == vuelo.Uid) vuelo.Objeto.amount = 1;
+
+                Item copia = ItemManager.Create(vuelo.Def, vuelo.Cantidad, vuelo.Skin);
+                if (copia == null) continue;
+                if (!copia.MoveToContainer(p.inventory.containerBelt, vuelo.Hueco, false)) { p.GiveItem(copia); continue; }
+                Seleccionar(p, copia);
+                if (bumeran) QuitarSiVuelve(p, vuelo.Uid);
+            }
+
+            var activo = p.GetActiveItem();
+            if (activo == null || activo.parent != p.inventory.containerBelt) return;
+
+            var melee = p.GetHeldEntity() as BaseMelee;
+            if (activo.info.shortname != "boomerang" && (melee == null || !melee.canThrowAsProjectile))
+            {
+                armaEnMano.Remove(p.userID);
+                return;
+            }
+
+            armaEnMano[p.userID] = new ArmaArrojada
+            {
+                Dueno = p.userID, Uid = activo.uid, Def = activo.info, Skin = activo.skin, Objeto = activo,
+                Hueco = activo.position, Cantidad = Mathf.Max(1, activo.amount), Habia = Unidades(p, activo.info)
+            };
+        }
+
+        // Si el bumerán original vuelve cuando ya se ha repuesto, se quita para no tener dos
+        private void QuitarSiVuelve(BasePlayer p, ItemId uid)
+        {
+            timer.Repeat(0.25f, 40, () =>
+            {
+                if (p == null || p.inventory == null) return;
+                var vuelto = Inventario(p).FirstOrDefault(i => i.uid == uid);
+                if (vuelto == null) return;
+                vuelto.RemoveFromContainer();
+                vuelto.Remove();
+                ItemManager.DoRemoves();
+            });
+        }
+
+        // Si el jugador mueve o suelta el arma a propósito, no cuenta como lanzada
+        private void Olvidar(Item item)
+        {
+            if (item == null) return;
+            foreach (var par in armaEnMano.Where(a => a.Value.Uid == item.uid).ToList()) armaEnMano.Remove(par.Key);
+        }
+
+        // Pone el arma en la mano, salvo que mientras tanto se haya sacado otra cosa
+        private void Seleccionar(BasePlayer p, Item item)
+        {
+            if (p == null || item == null) return;
+            Action poner = () =>
+            {
+                if (p == null || p.IsDead() || p.inventory == null || !item.IsValid()) return;
+                if (item.parent != p.inventory.containerBelt) return;
+                var activo = p.GetActiveItem();
+                if (activo != null && activo != item) return;
+                if (activo == null) p.UpdateActiveItem(item.uid);
+                p.ClientRPC(RpcTarget.Player("SetActiveBeltSlot", p), item.position, item.uid);
+            };
+            timer.Once(0.2f, poner);
+            timer.Once(0.6f, poner); // por si el juego lo guarda después
+        }
+
+        // Munición que admite el arma, leída del juego
+        private static bool MunicionSirve(ItemDefinition def, BaseProjectile arma)
+        {
+            if (def.shortname == "ammo.rocket.smoke") return false; // cohete de humo: no se ofrece
+            var mod = def.GetComponent<ItemModProjectile>();
+            return mod != null && (mod.ammoType & arma.primaryMagazine.definition.ammoTypes) != 0;
+        }
+
+        private void SincronizarMunicion(BasePlayer p)
+        {
+            var principal = p?.inventory?.containerMain;
+            if (principal == null) return;
+
+            if (LanzablesInfinitos(p)) RellenarLanzables(p);
+            else RestaurarLanzables(p);
+
+            var tipos = new List<ItemDefinition>();
+            var arma = p.GetHeldEntity() as BaseProjectile;
+            if (arma != null && arma.primaryMagazine != null && !p.IsDead() && !p.IsSleeping() && MunicionInfinita(p))
+                tipos = ItemManager.itemList.Where(d => MunicionSirve(d, arma)).ToList();
+
+            var ocultas = principal.itemList.Where(i => i.name == MunicionOculta).ToList();
+            if (ocultas.Count == tipos.Count && ocultas.All(i => tipos.Contains(i.info)))
+            {
+                foreach (var i in ocultas)
+                {
+                    if (i.amount != i.MaxStackable()) { i.amount = i.MaxStackable(); i.MarkDirty(); }
+                }
+                return;
+            }
+
+            QuitarMunicionOculta(p);
+            if (tipos.Count == 0) return;
+
+            int hueco = HuecosVisibles;
+            foreach (var def in tipos)
+            {
+                while (principal.GetSlot(hueco) != null) hueco++;
+                if (principal.capacity <= hueco) principal.capacity = hueco + 1;
+
+                var item = ItemManager.Create(def, 1);
+                item.name = MunicionOculta;
+                if (!item.MoveToContainer(principal, hueco, false)) { item.Remove(); continue; }
+                item.amount = item.MaxStackable();
+                item.MarkDirty();
+            }
+            p.inventory.SendSnapshot();
+        }
+
+        private void QuitarMunicionOculta(BasePlayer p)
+        {
+            var principal = p?.inventory?.containerMain;
+            if (principal == null) return;
+            var ocultas = principal.itemList.Where(i => i.name == MunicionOculta).ToList();
+            if (ocultas.Count == 0) return;
+
+            foreach (var i in ocultas) { i.RemoveFromContainer(); i.Remove(); }
+            ItemManager.DoRemoves();
+
+            int capacidad = HuecosVisibles;
+            foreach (var i in principal.itemList) capacidad = Mathf.Max(capacidad, i.position + 1);
+            principal.capacity = capacidad;
+            p.inventory.SendSnapshot();
+        }
+
+        private void RecargarArma(BaseProjectile arma)
+        {
+            if (arma == null || arma.primaryMagazine == null) return;
+            arma.primaryMagazine.contents = arma.primaryMagazine.capacity;
+            arma.SendNetworkUpdateImmediate();
+        }
+
         private void RecargarMunicion(BasePlayer jugador)
         {
-            if (!arenaActiva || !config.InfinitePlayerAmmo) return;
-            if (jugador == null || botNpcs.Contains(jugador) || !TienePermiso(jugador)) return;
+            if (MunicionInfinita(jugador)) RecargarArma(jugador.GetHeldEntity() as BaseProjectile);
+        }
 
-            BaseProjectile arma = jugador.GetHeldEntity() as BaseProjectile;
-            if (arma == null || arma.primaryMagazine == null) return;
-
-            if (arma.primaryMagazine.contents < arma.primaryMagazine.capacity)
+        // Manda el arma actualizada al cliente, para que se vea la munición sin tener que disparar
+        private void RefrescarArma(BaseProjectile arma)
+        {
+            Action enviar = () =>
             {
-                arma.primaryMagazine.contents = arma.primaryMagazine.capacity;
+                if (arma == null || arma.IsDestroyed) return;
+                arma.GetItem()?.MarkDirty();
                 arma.SendNetworkUpdateImmediate();
-            }
+            };
+            enviar();
+            timer.Once(0.2f, enviar); // segundo envío por si el cliente lo pisa al empezar su recarga
+        }
+
+        // Al elegir un tipo en la rueda del juego
+        private object OnAmmoSwitch(BaseProjectile arma, BasePlayer p, ItemDefinition def)
+        {
+            if (arma == null || def == null || arma.primaryMagazine == null || !MunicionInfinita(p)) return null;
+            if (!MunicionSirve(def, arma)) return null;
+
+            arma.primaryMagazine.ammoType = def;
+            RecargarArma(arma);
+            RefrescarArma(arma);
+            return true;
+        }
+
+        // Al pulsar R
+        private object OnWeaponReload(BaseProjectile arma, BasePlayer p)
+        {
+            if (arma == null || arma.primaryMagazine == null || !MunicionInfinita(p)) return null;
+            RecargarArma(arma);
+            RefrescarArma(arma);
+            return true;
+        }
+
+        private void OnActiveItemChanged(BasePlayer p, Item anterior, Item nuevo)
+        {
+            NextTick(() => SincronizarMunicion(p));
+        }
+
+        private void OnRocketLaunched(BasePlayer p, BaseEntity cohete)
+        {
+            RecargarMunicion(p);
+        }
+
+        // El lanzallamas gasta combustible mientras dispara, así que se rellena continuamente
+        private void OnPlayerInput(BasePlayer p, InputState input)
+        {
+            // Antes de lanzar un explosivo se asegura que el montón está lleno (p. ej. recién dado)
+            if ((input.WasJustPressed(BUTTON.FIRE_PRIMARY) || input.WasJustPressed(BUTTON.FIRE_SECONDARY))
+                && p.GetHeldEntity() is ThrownWeapon) RellenarLanzables(p);
+
+            var lanza = p.GetHeldEntity() as FlameThrower;
+            if (lanza == null || lanza.ammo >= lanza.maxAmmo || !MunicionInfinita(p)) return;
+            lanza.ammo = lanza.maxAmmo;
+            lanza.SendNetworkUpdateImmediate();
+        }
+
+        private void OnFlameThrowerBurn(FlameThrower lanza, BaseEntity llama)
+        {
+            if (lanza != null && MunicionInfinita(lanza.GetOwnerPlayer())) lanza.ammo = lanza.maxAmmo;
+        }
+
+        // Granadas, C4, cargas, etc.: se devuelve la unidad lanzada
+        private void OnExplosiveThrown(BasePlayer p, BaseEntity e, ThrownWeapon arma)
+        {
+            DevolverLanzable(p, arma);
+        }
+
+        private void OnExplosiveDropped(BasePlayer p, BaseEntity e, ThrownWeapon arma)
+        {
+            DevolverLanzable(p, arma);
+        }
+
+        private void DevolverLanzable(BasePlayer p, ThrownWeapon arma)
+        {
+            if (!LanzablesInfinitos(p)) return;
+            var lanzado = arma?.GetItem();
+            var def = lanzado?.info;
+            NextTick(() =>
+            {
+                RellenarLanzables(p);
+                Seleccionar(p, lanzado);
+            });
+
+            // Construir, si está activo, añade además una unidad suelta en otro hueco: se quita
+            object otro = Construir?.Call("Infinito", p);
+            if (def == null || !(otro is bool && (bool)otro)) return;
+
+            var habia = Inventario(p).ToDictionary(i => i.uid, i => i.amount);
+            timer.Once(0.2f, () =>
+            {
+                if (p == null || p.IsDead() || p.inventory == null) return;
+                foreach (var i in Inventario(p))
+                {
+                    if (i.info != def) continue;
+                    int antes;
+                    if (!habia.TryGetValue(i.uid, out antes)) { i.RemoveFromContainer(); i.Remove(); }
+                    else if (i.amount > antes && !marcas.ContainsKey(i)) { i.amount = antes; i.MarkDirty(); }
+                }
+                ItemManager.DoRemoves();
+            });
+        }
+
+        // Antes de que se cree el cadáver, para que la munición oculta no acabe en él
+        private void OnPlayerDeath(BasePlayer p, HitInfo info)
+        {
+            QuitarMunicionOculta(p);
+            RestaurarLanzables(p);
         }
 
         #endregion
